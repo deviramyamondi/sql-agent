@@ -1,69 +1,123 @@
 import os
+import re
+import sqlite3
+import tempfile
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
-
-from agent import ask_agent
-from init_db import setup_database
-from optimizer import execute_with_metrics
+from agent import ask_agent_with_sql
 
 load_dotenv()
 
-st.set_page_config(page_title="SQL Agent", page_icon="🗄️", layout="wide")
+st.set_page_config(page_title="SQL Agent", layout="wide")
 st.title("SQL Agent — Natural Language to Optimized SQL")
 
-if not os.path.exists("store.db"):
-    setup_database("store.db")
+DEFAULT_SQL = (
+    "SELECT name, sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL;"
+)
 
-tab_chat, tab_inspector = st.tabs(["Ask the Agent", "SQL Safety & Optimizer"])
+st.session_state.setdefault("last_answer", "")
+st.session_state.setdefault("last_sql_queries", [])
+st.session_state.setdefault("sql_query_box", DEFAULT_SQL)
+st.session_state.setdefault("sql_editor_version", 0)
 
-with tab_chat:
-    st.write("Ask a question about the sample e-commerce database in plain English.")
+# ---------- Sidebar: Data Source ----------
+st.sidebar.header("1. Choose Data Source")
+uploaded_file = st.sidebar.file_uploader(
+    "Upload your own CSV, Excel, or SQLite (.db) file",
+    type=["csv", "xlsx", "db", "sqlite"],
+    help="Upload sales, students, or any dataset. Leave empty to use the sample e-commerce database.",
+)
+
+DEFAULT_DB_URI = os.getenv("DATABASE_URI", "sqlite:///store.db")
+active_db_uri = DEFAULT_DB_URI
+active_label = "Sample E-commerce Database (store.db)"
+
+if uploaded_file is not None:
+    file_ext = os.path.splitext(uploaded_file.name)[1].lower()
+    temp_dir = tempfile.gettempdir()
+
+    if file_ext in [".db", ".sqlite"]:
+        temp_db_path = os.path.join(temp_dir, "uploaded_user.db")
+        with open(temp_db_path, "wb") as f:
+            f.write(uploaded_file.getvalue())
+        active_db_uri = f"sqlite:///{temp_db_path}"
+        active_label = f"Uploaded Database: {uploaded_file.name}"
+        st.sidebar.success(f"Connected to {uploaded_file.name}")
+
+    elif file_ext in [".csv", ".xlsx"]:
+        try:
+            df = pd.read_csv(uploaded_file) if file_ext == ".csv" else pd.read_excel(uploaded_file)
+            table_name = re.sub(r"[^a-zA-Z0-9_]", "_", os.path.splitext(uploaded_file.name)[0]).lower()
+            if not table_name or table_name[0].isdigit():
+                table_name = f"table_{table_name}"
+            df.columns = [re.sub(r"[^a-zA-Z0-9_]", "_", str(c).strip()).lower() for c in df.columns]
+
+            temp_db_path = os.path.join(temp_dir, "uploaded_user.db")
+            conn = sqlite3.connect(temp_db_path)
+            df.to_sql(table_name, conn, if_exists="replace", index=False)
+            conn.close()
+
+            active_db_uri = f"sqlite:///{temp_db_path}"
+            active_label = f"Uploaded File: {uploaded_file.name} (table: {table_name})"
+            st.sidebar.success(f"Loaded table `{table_name}` ({len(df)} rows)")
+            with st.sidebar.expander("Preview uploaded data"):
+                st.dataframe(df.head(5), use_container_width=True)
+        except Exception as e:
+            st.sidebar.error(f"Could not read file: {e}")
+
+st.caption(f"Active Database: **{active_label}**")
+
+tab1, tab2 = st.tabs(["Ask the Agent", "SQL Safety & Optimizer"])
+
+with tab1:
     question = st.text_input(
         "Your question",
         placeholder="e.g., What is our best-selling product by total revenue?",
     )
-    if st.button("Run Agent", type="primary") and question.strip():
-        with st.spinner("Generating and running SQL..."):
-            try:
-                answer = ask_agent(question)
-                st.subheader("Answer")
-                st.write(answer)
-            except Exception as e:
-                st.error(f"Error: {e}")
 
-with tab_inspector:
-    st.write("Test a read-only SQL query to view its execution time, query plan, and optimization tips.")
-    default_sql = (
-        "SELECT p.name, SUM(o.total_amount) AS revenue\n"
-        "FROM orders o\n"
-        "JOIN products p ON o.product_id = p.product_id\n"
-        "GROUP BY p.name\n"
-        "ORDER BY revenue DESC\n"
-        "LIMIT 5;"
+    if st.button("Run Agent", type="primary"):
+        if not question.strip():
+            st.warning("Please enter a question first.")
+        else:
+            with st.spinner("Thinking and querying the database..."):
+                try:
+                    result = ask_agent_with_sql(question, db_uri=active_db_uri)
+                    st.session_state.last_answer = result["output"]
+                    st.session_state.last_sql_queries = result["sql_queries"]
+                    st.session_state.sql_query_box = result["sql_queries"][-1]
+                    st.session_state.sql_editor_version += 1
+                except Exception as e:
+                    st.error(f"Error: {e}")
+
+    if st.session_state.last_answer:
+        st.success("Answer:")
+        st.write(st.session_state.last_answer)
+
+    if st.session_state.last_sql_queries:
+        st.subheader("Generated SQL Query")
+        for q in st.session_state.last_sql_queries:
+            st.code(q, language="sql")
+
+with tab2:
+    sql_query = st.text_area(
+        "SQL Query",
+        value=st.session_state.sql_query_box,
+        height=160,
+        key=f"sql_query_editor_{st.session_state.sql_editor_version}",
     )
-    sql_input = st.text_area("SQL Query", value=default_sql, height=150)
-    if st.button("Analyze & Execute"):
-        try:
-            result = execute_with_metrics("store.db", sql_input)
-            st.success(f"Executed in {result['execution_time_ms']} ms")
-            if result["rows"]:
-                df = pd.DataFrame(result["rows"], columns=result["columns"])
-                st.dataframe(df, use_container_width=True)
-            else:
-                st.info("Query returned no rows.")
 
-            col1, col2 = st.columns(2)
-            with col1:
-                st.markdown("**EXPLAIN QUERY PLAN**")
-                for step in result["query_plan"]:
-                    st.code(step)
-            with col2:
-                st.markdown("**Optimization Tips**")
-                if result["tips"]:
-                    for tip in result["tips"]:
-                        st.warning(tip)
-                else:
-                    st.info("No basic optimization issues detected.")
-        except Exception as e:
-            st.error(str(e))
+    if st.button("Analyze & Execute"):
+        forbidden = ["drop", "delete", "update", "insert", "alter", "truncate"]
+        q_lower = sql_query.lower()
+        if any(f"{word} " in q_lower or f"{word}\n" in q_lower for word in forbidden):
+            st.error("Blocked: Only read-only SELECT queries are allowed.")
+        else:
+            try:
+                db_path = active_db_uri.replace("sqlite:///", "", 1)
+                conn = sqlite3.connect(db_path)
+                result_df = pd.read_sql_query(sql_query, conn)
+                conn.close()
+                st.dataframe(result_df, use_container_width=True)
+            except Exception as e:
+                st.error(f"SQL Error: {e}")
