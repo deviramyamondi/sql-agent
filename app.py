@@ -6,6 +6,7 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 from agent import ask_agent_with_sql
+from viz import render_auto_visuals
 
 load_dotenv()
 
@@ -20,6 +21,7 @@ st.session_state.setdefault("last_answer", "")
 st.session_state.setdefault("last_sql_queries", [])
 st.session_state.setdefault("sql_query_box", DEFAULT_SQL)
 st.session_state.setdefault("sql_editor_version", 0)
+st.session_state.setdefault("last_result_df", None)
 
 # ---------- Sidebar: Data Source ----------
 st.sidebar.header("1. Choose Data Source")
@@ -83,10 +85,12 @@ with tab1:
             with st.spinner("Thinking and querying the database..."):
                 try:
                     result = ask_agent_with_sql(question, db_uri=active_db_uri)
-                    st.session_state.last_answer = result["output"]
-                    st.session_state.last_sql_queries = result["sql_queries"]
-                    st.session_state.sql_query_box = result["sql_queries"][-1]
-                    st.session_state.sql_editor_version += 1
+                    queries = result.get("sql_queries") or []
+                    st.session_state.last_answer = result.get("output", "")
+                    st.session_state.last_sql_queries = queries
+                    if queries:
+                        st.session_state.sql_query_box = queries[-1]
+                        st.session_state.sql_editor_version += 1
                 except Exception as e:
                     st.error(f"Error: {e}")
 
@@ -118,6 +122,11 @@ with tab2:
                 conn = sqlite3.connect(db_path)
                 result_df = pd.read_sql_query(sql_query, conn)
                 conn.close()
-                st.dataframe(result_df, use_container_width=True)
+                st.session_state.last_result_df = result_df
             except Exception as e:
                 st.error(f"SQL Error: {e}")
+
+    if st.session_state.last_result_df is not None:
+        result_df = st.session_state.last_result_df
+        st.dataframe(result_df, use_container_width=True)
+        render_auto_visuals(result_df, key_prefix="inspector")
